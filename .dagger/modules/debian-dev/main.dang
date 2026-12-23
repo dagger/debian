@@ -1,0 +1,251 @@
+"""
+Checks of the debian module. They need an amd64 engine.
+"""
+type DebianDev {
+  """
+  A compiler toolchain, git, curl, Python and an overlay on Debian 13.
+  """
+  trixie: Void @check {
+    smoke("trixie")
+  }
+
+  """
+  The same on Debian 12.
+  """
+  bookworm: Void @check {
+    smoke("bookworm")
+  }
+
+  """
+  A file trigger of a Base package fires for a requested package.
+  """
+  fileTriggers: Void @check {
+    debian(packages: ["screen"]).container
+      .withExec(["sh", "-exc", """
+        grep -qx /usr/bin/screen /etc/shells
+        test -z "$(dpkg --audit)"
+      """])
+      .sync
+    null
+  }
+
+  """
+  Without enableApt there is the Base system only, and no apt.
+  """
+  withoutApt: Void @check {
+    debian.container
+      .withExec(["sh", "-exc", """
+        installed=$(dpkg-query -W -f='${db:Status-Abbrev}\n' | grep -c '^ii')
+        test "$installed" -ge 50
+        test "$installed" -le 65
+        if command -v apt-get; then exit 1; fi
+        test -z "$(ls /etc/apt/sources.list.d 2>/dev/null)"
+        test -z "$(dpkg --audit)"
+      """])
+      .sync
+    null
+  }
+
+  """
+  With enableApt, apt-get works, and it knows which packages are dependencies.
+  """
+  withApt: Void @check {
+    debian(packages: ["git", "libz-dev"], enableApt: true).container
+      .withExec(["bash", "-exc", """
+        apt-mark showmanual | grep -qx git
+        # libz-dev is virtual, so its provider was asked for.
+        apt-mark showmanual | grep -qx zlib1g-dev
+        apt-mark showauto | grep -qx git-man
+        if apt-mark showauto | grep -qx bash; then exit 1; fi
+        test -z "$(apt-get autoremove -s | grep '^Remv')"
+        apt-get remove --auto-remove -s git | grep '^Remv git-man '
+        apt-get update -qq
+        apt-get install -y -qq jq > /dev/null
+        jq --version
+        test -z "$(dpkg --audit)"
+      """])
+      .sync
+    null
+  }
+
+  """
+  resolve's pins install the same packages again, and a pin of an older Base
+  package applies to the Base system.
+  """
+  pins: Void @check {
+    let locked = debian(packages: ["jq", "curl", "ca-certificates"]).resolve
+    let again = debian(packages: locked).resolve
+    assert { again.join("\n") == locked.join("\n") }
+    debian(packages: locked).container
+      .withExec(["sh", "-exc", "jq --version; curl -fsSI https://deb.debian.org/ > /dev/null"])
+      .sync
+
+    # A Base package with an older version still in the archive.
+    let older = debian(enableApt: true).container
+      .withExec(["bash", "-c", """
+        set -ex
+        apt-get update -qq
+        for p in $(dpkg-query -W -f='${Package}\n'); do
+          for v in $(apt-cache madison $p | awk '{print $3}' | sort -u); do
+            if dpkg --compare-versions "$v" lt "$(dpkg-query -W -f='${Version}' $p)" &&
+              apt-get install -s -y --allow-downgrades "$p=$v" > /tmp/plan && ! grep -q '^Remv' /tmp/plan; then
+              echo "$p=$v"
+              exit 0
+            fi
+          done
+        done
+        echo "no Base package has an older version in the archive" >&2
+        exit 1
+      """])
+      .stdout
+      .trimSpace
+    let name = older.split("=")[0]!
+    let pinned = debian(packages: [older]).resolve
+    print("pinned " + older)
+    assert { pinned.contains(older) }
+    let installed = debian(packages: [older]).container
+      .withExec(["dpkg-query", "-W", "-f=${Package}=${Version}", name])
+      .stdout
+    assert { installed == older }
+    null
+  }
+
+  """
+  An arm64 root on an amd64 engine: apt and unpacking run natively, and only
+  dpkg's configure step is emulated.
+  """
+  arm64: Void @check {
+    let system = debian(arch: "arm64", packages: ["curl", "ca-certificates"])
+    assert { system.resolve.any { pin => pin.hasPrefix("libc6=") } }
+    system.container
+      .withExec(["sh", "-exc", """
+        test "$(dpkg --print-architecture)" = arm64
+        test "$(uname -m)" = aarch64
+        curl -fsSI https://deb.debian.org/ > /dev/null
+        test -z "$(dpkg --audit)"
+      """])
+      .sync
+    null
+  }
+
+  """
+  directory gives a sysroot that a cross compiler links against, and the result
+  runs on arm64.
+  """
+  arm64Sysroot: Void @check {
+    let sysroot = debian(arch: "arm64", packages: ["libc6-dev"]).directory
+    let binary = debian(arch: "amd64", packages: ["gcc-aarch64-linux-gnu"]).container
+      .withMountedDirectory("/sysroot", sysroot)
+      .withNewFile("/hello.c", "#include <stdio.h>\nint main(void) { puts(\"hello arm64\"); return 0; }\n")
+      .withExec(["sh", "-exc", """
+        test -L /sysroot/lib
+        test ! -e /sysroot/var/lib/dpkg
+        aarch64-linux-gnu-gcc --sysroot=/sysroot /hello.c -o /hello
+        aarch64-linux-gnu-readelf -h /hello | grep AArch64
+      """])
+      .file("/hello")
+    let output = debian(arch: "arm64").container.withFile("/hello", binary).withExec(["/hello"]).stdout
+    assert { output == "hello arm64\n" }
+    null
+  }
+
+  """
+  directory holds the requested packages and their dependencies, without a Base
+  system or a dpkg database, and its programs run.
+  """
+  plainDirectory: Void @check {
+    container
+      .from("docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979")
+      .withMountedDirectory("/d", debian(packages: ["jq"]).directory)
+      .withExec(["sh", "-exc", """
+        test -L /d/bin
+        test -L /d/lib64
+        test ! -e /d/var/lib/dpkg
+        test "$(stat -c %Y /d /d/var/lib | sort -u)" = 1700000000
+        test ! -e /d/usr/bin/bash
+        LD_LIBRARY_PATH=/d/usr/lib/x86_64-linux-gnu /d/usr/bin/jq --version
+      """])
+      .sync
+    null
+  }
+
+  """
+  directory has the links that paths to other dynamic loaders lead through.
+  """
+  loaderLinks: Void @check {
+    container
+      .from("docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979")
+      .withMountedDirectory("/i386", debian(release: "bookworm", packages: ["libc6-i386"]).directory)
+      .withMountedDirectory("/ppc64el", debian(release: "bookworm", arch: "ppc64el", packages: ["libc6"]).directory)
+      .withExec(["sh", "-exc", """
+        # Follow a link inside the sysroot, where an absolute target starts too.
+        inside() {
+          target=$(readlink "$1$2")
+          case $target in /*) ;; *) target=$(dirname "$2")/$target ;; esac
+          test -e "$1$target"
+        }
+        inside /i386 /lib/ld-linux.so.2
+        inside /ppc64el /lib64/ld64.so.2
+      """])
+      .sync
+    null
+  }
+
+  """
+  sid resolves.
+  """
+  sid: Void @check {
+    assert { debian(release: "sid", packages: ["jq"]).resolve.any { pin => pin.hasPrefix("jq=") } }
+    null
+  }
+
+  """
+  The contents, types, modes, owners and times of a build, to compare two
+  builds with each other.
+  """
+  manifest(release: String! = "trixie", packages: [String!]! = [], ofDirectory: Boolean! = false): File! {
+    let system = debian(release: release, packages: packages)
+    # The result is mounted, so this exec's own mounts do not touch it.
+    let tree = if (ofDirectory) { system.directory } else { system.container.rootfs }
+    container
+      .from("docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979")
+      .withMountedDirectory("/m", tree)
+      .withExec(["bash", "-ec", """
+        # The excluded paths are the mounts of this exec.
+        list() {
+          find /m -xdev \( -path /m/proc -o -path /m/sys -o -path /m/dev -o -path /m/.init -o -path /m/.init-session \
+            -o -path /m/etc/hosts -o -path /m/etc/resolv.conf \) -prune -o "$@"
+        }
+        {
+          list -printf 'meta %y %m %U:%G %T@ %p -> %l\n'
+          list -type f -print0 | xargs -0 sha256sum | sed 's/^/sha /'
+        } | LC_ALL=C sort > /dev/shm/manifest
+        cp /dev/shm/manifest /manifest.txt
+      """])
+      .file("/manifest.txt")
+  }
+
+  let smoke(release: String!): Void {
+    let output = debian(release: release, packages: ["build-essential", "git", "curl", "ca-certificates", "python3"])
+      .container(overlays: [container.withNewFile("/etc/dagger-overlay", "overlaid\n")])
+      .withWorkdir("/work")
+      .withExec(["bash", "-exc", """
+        test -z "$(dpkg --audit)"
+        echo 'int main(void) { return 0; }' > a.c
+        gcc a.c -o a && ./a
+        printf '#include <iostream>\nint main() { std::cout << "cxx"; }\n' > b.cpp
+        g++ b.cpp -o b && test "$(./b)" = cxx
+        git init -q repo
+        git -C repo -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m x
+        test "$(curl -sS -o /dev/null -w '%{http_code}' https://deb.debian.org/debian/README)" = 200
+        python3 -c 'import json, sqlite3, ssl'
+        test "$(echo a b | awk '{ print $2 }')" = b
+        test "$(cat /etc/dagger-overlay)" = overlaid
+        test -z "$(dpkg -V | grep -v '^??5?????? c ')"
+        echo smoke ok
+      """])
+      .stdout
+    assert { output.contains("smoke ok") }
+    null
+  }
+}

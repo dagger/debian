@@ -1,0 +1,5 @@
+# The debian-dev module holds this repository's checks: run them with
+# `dagger check`.
+[modules.debian-dev]
+source = ".dagger/modules/debian-dev"
+main = true
